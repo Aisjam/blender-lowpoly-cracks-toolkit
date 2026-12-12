@@ -4,13 +4,11 @@ Version 0.3.0 | Created by [Aisjam](https://aisjam.com.au/)
 
 LP Cracks Toolkit generates stress cracks, recursive Y fractures, lightning cracks, chipped corners, damaged edges and surface pits on existing solid meshes. It uses seeded Boolean cutters, not textures, sculpting or displacement. The original mesh remains unchanged until you choose to bake a copy.
 
-![LP Cracks Toolkit v0.3.0 demo](examples/LP_Cracks_Toolkit_0.3.0_Preview.png)
-
 ## Install
 
 Blender 4.2 or newer. Tested in Blender 4.3.2.
 
-[Download the v0.3.0 install ZIP](releases/LP_Cracks_Toolkit_0.3.0.zip) or open the [example scene](examples/LP_Cracks_Toolkit_0.3.0_Demo.blend).
+**[Download LP_Cracks_Toolkit_0.3.0.zip](https://github.com/Aisjam/blender-lowpoly-cracks-toolkit/raw/refs/heads/main/releases/LP_Cracks_Toolkit_0.3.0.zip)**. Install this ZIP directly; the GitHub source archive is not the recommended extension installer.
 
 This is the renamed Stonewright v0.3.0. Uninstall or disable the former add-on before enabling LP Cracks Toolkit; legacy operator IDs and saved object settings are retained to preserve compatibility with existing scenes.
 
@@ -113,7 +111,7 @@ Use a simple closed block as the source; avoid unnecessary subdivisions before d
 
 ## Development
 
-The source is in `lp_cracks_toolkit/`. Build the installable Blender extension with `python3 build_zip.py`. Run each test with `blender --background --factory-startup --python-exit-code 1 --python tests/test_damage.py`, replacing the script path for the other tests. The demo generation script is in `examples/make_demo.py`.
+The extension source and Blender manifest live at the repository root. Build the installable Blender extension with `python3 build_zip.py`. Run each test with `blender --background --factory-startup --python-exit-code 1 --python tests/test_damage.py`, replacing the script path for the other tests. The demo generation script is in `examples/make_demo.py`.
 
 ## Validation
 

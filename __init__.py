@@ -1,0 +1,864 @@
+bl_info = {
+    "name": "LP Cracks Toolkit",
+    "author": "Aisjam",
+    "version": (0, 3, 0),
+    "blender": (4, 2, 0),
+    "location": "3D View > Sidebar > LP Cracks Toolkit",
+    "description": "Seeded, editable stone cracks, chips and surface damage",
+    "category": "Object",
+}
+
+import bpy
+import bmesh
+import hashlib
+import math
+import random
+from mathutils import Vector, Matrix
+from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty, EnumProperty
+from .surface import SurfaceWalker, wrapped_paths
+
+PREFIX = "SW | "
+TAG = "_stonewright_cutter"
+SETTINGS = (
+    "seed", "unique_seed", "cracks", "crack_type", "branch_iterations", "branch_angle",
+    "branch_length_falloff", "branch_thickness_falloff", "branch_probability",
+    "branch_angle_variation", "tip_taper", "distribution", "count_mode", "scatter_density",
+    "scatter_spacing", "surface_filter", "size_mode", "length_units", "width_units",
+    "depth_units", "length_variation", "direction_angle", "direction_variation",
+    "crack_length", "crack_width", "crack_depth",
+    "path_mode", "wrap_max_angle", "wrap_max_crossings",
+    "jaggedness", "segments", "corner_chips", "edge_chips", "chip_size",
+    "chip_depth", "pits", "pit_size", "sharp_angle", "cut_material",
+)
+PRESETS = {
+    "LIGHT": (1, .65, .025, .035, .35, 5, 2, 2, .075, .65, 0, .09),
+    "WEATHERED": (2, .85, .04, .065, .65, 6, 3, 4, .12, .75, 1, .12),
+    "RUINED": (3, 1.1, .065, .12, .85, 7, 5, 6, .20, .9, 2, .18),
+}
+PRESET_KEYS = ("cracks", "crack_length", "crack_width", "crack_depth",
+               "jaggedness", "segments", "corner_chips", "edge_chips",
+               "chip_size", "chip_depth", "pits", "pit_size")
+
+
+class STONEWRIGHT_Settings(bpy.types.PropertyGroup):
+    seed: IntProperty(name="Seed", default=0, min=0, max=2147483647)
+    unique_seed: BoolProperty(name="Vary by Object", default=True,
+                             description="Combine the seed with the object name")
+    cracks: IntProperty(name="Count", default=2, min=0, max=64)
+    distribution: EnumProperty(name="Placement", items=[
+        ('FACE', "Face Based", "Choose large faces; one per face until the pool is exhausted"),
+        ('SPACED', "Spaced Surface", "Area-weighted random surface sampling with minimum 3D spacing"),
+    ], default='FACE')
+    count_mode: EnumProperty(name="Count Mode", items=[
+        ('COUNT', "Fixed Count", "Request a fixed number of crack roots"),
+        ('DENSITY', "Surface Density", "Request cracks per square Blender unit of eligible surface"),
+    ], default='COUNT')
+    scatter_density: FloatProperty(name="Density", default=.35, min=0, max=100,
+                                   soft_max=5, precision=2,
+                                   description="Crack roots per square local Blender unit, capped at 64")
+    scatter_spacing: FloatProperty(name="Minimum Spacing", default=.8, min=0, max=10000,
+                                   soft_max=10, subtype='DISTANCE', unit='LENGTH',
+                                   description="Minimum 3D distance between crack roots on this object")
+    surface_filter: EnumProperty(name="Surface Filter", items=[
+        ('ALL', "All Surfaces", "All eligible faces"),
+        ('WALLS', "Walls", "Normals within 30 degrees of horizontal"),
+        ('TOP', "Upward Faces", "Normals pointing mostly upward"),
+        ('BOTTOM', "Downward Faces", "Normals pointing mostly downward"),
+    ], default='ALL')
+    size_mode: EnumProperty(name="Crack Dimensions", items=[
+        ('RELATIVE', "Relative to Mesh", "Length follows face size; width and depth follow shortest mesh dimension"),
+        ('ABSOLUTE', "Absolute Units", "Fixed dimensions in local Blender units; apply scale first"),
+    ], default='RELATIVE')
+    length_units: FloatProperty(name="Length", default=1.0, min=.001, max=10000,
+                                soft_max=10, subtype='DISTANCE', unit='LENGTH')
+    width_units: FloatProperty(name="Width", default=.06, min=.0001, max=1000,
+                               soft_max=.5, subtype='DISTANCE', unit='LENGTH')
+    depth_units: FloatProperty(name="Depth", default=.08, min=.0001, max=1000,
+                               soft_max=.5, subtype='DISTANCE', unit='LENGTH')
+    length_variation: FloatProperty(name="Length Variation", default=.15, min=0, max=.95, subtype='FACTOR')
+    direction_angle: FloatProperty(name="Direction", default=0, min=-math.pi, max=math.pi, subtype='ANGLE')
+    direction_variation: FloatProperty(name="Direction Randomness", default=1, min=0, max=1,
+                                       subtype='FACTOR', description="0 follows Direction; 1 allows all angles")
+    tip_taper: FloatProperty(name="Tip Thickness", default=.08, min=.02, max=1, subtype='FACTOR',
+                             description="Low values create thin pointed ends; 1 leaves blunt cuts")
+    branch_probability: FloatProperty(name="Split Probability", default=1, min=0, max=1,
+                                      subtype='FACTOR', description="Chance of each possible recursive split")
+    branch_angle_variation: FloatProperty(name="Angle Variation", default=.16, min=0, max=.9,
+                                         subtype='FACTOR', description="Random variation in the branch angle")
+    crack_type: EnumProperty(name="Crack Type", items=[
+        ('STRESS', "Stress", "Single irregular fracture"),
+        ('Y', "Y Fracture", "Recursive binary branching fracture"),
+        ('LIGHTNING', "Lightning", "Sharp alternating zigzag fracture"),
+        ('RANDOM', "Random", "Seeded mix of stress, Y and lightning fractures"),
+    ], default='STRESS')
+    path_mode: EnumProperty(name="Path Mode", items=[
+        ('WRAP', "Wrap Across Surfaces", "Walk along connected faces and continue over edges"),
+        ('PLANAR', "Single Plane", "Original straight face-plane projection"),
+    ], default='PLANAR')
+    wrap_max_angle: FloatProperty(name="Max Corner Angle", default=math.radians(135),
+                                  min=math.radians(1), max=math.radians(179), subtype='ANGLE',
+                                  description="Stop if a face transition exceeds this angle")
+    wrap_max_crossings: IntProperty(name="Corner Crossings", default=8, min=0, max=32,
+                                    description="Maximum changes of face normal per trace direction or Y branch; coplanar diagonals do not count")
+    branch_iterations: IntProperty(name="Branch Iterations", default=2, min=0, max=4,
+                                   description="Number of recursive splits; 0 = trunk only, 1 = Y, 2 = both tips split again")
+    branch_angle: FloatProperty(name="Branch Angle", default=math.radians(34),
+                                min=math.radians(10), max=math.radians(70), subtype='ANGLE',
+                                description="Half-angle of each split relative to the incoming branch")
+    branch_length_falloff: FloatProperty(name="Length Falloff", default=.65, min=.3, max=.85,
+                                          subtype='FACTOR', description="Length multiplier per iteration")
+    branch_thickness_falloff: FloatProperty(name="Thickness Falloff", default=.65, min=.35, max=.9,
+                                             subtype='FACTOR', description="Width and depth multiplier per iteration")
+    crack_length: FloatProperty(name="Length (face ratio)", default=.85, min=.1, max=2.0)
+    crack_width: FloatProperty(name="Width (size ratio)", default=.04, min=.002, max=.3, precision=3)
+    crack_depth: FloatProperty(name="Depth (size ratio)", default=.065, min=.002, max=.5, precision=3)
+    jaggedness: FloatProperty(name="Jaggedness", default=.65, min=0, max=1, subtype='FACTOR')
+    segments: IntProperty(name="Segments", default=6, min=2, max=16)
+    corner_chips: IntProperty(name="Corner Chips", default=3, min=0, max=12)
+    edge_chips: IntProperty(name="Edge Chips", default=4, min=0, max=16)
+    chip_size: FloatProperty(name="Size (ratio)", default=.12, min=.01, max=.45)
+    chip_depth: FloatProperty(name="Depth Factor", default=.75, min=.1, max=2.0)
+    pits: IntProperty(name="Count", default=1, min=0, max=8)
+    pit_size: FloatProperty(name="Size (ratio)", default=.12, min=.01, max=.4)
+    sharp_angle: FloatProperty(name="Sharp Edge Angle", default=math.radians(25),
+                               min=math.radians(1), max=math.radians(179), subtype='ANGLE')
+    cut_material: IntProperty(name="Cut Material Slot", default=0, min=0, max=32767,
+                              description="Zero = first material; otherwise use the indicated 1-based existing material slot")
+
+
+def valid_target(obj):
+    return obj is not None and obj.type == 'MESH' and not obj.get(TAG) and not obj.library
+
+
+def damage_mods(obj):
+    return [m for m in obj.modifiers if m.type == 'BOOLEAN' and m.name.startswith(PREFIX)]
+
+
+def owned_cutters(obj):
+    return [child for child in obj.children if child.get(TAG)]
+
+
+def remove_cutter(cutter):
+    mesh = cutter.data
+    bpy.data.objects.remove(cutter, do_unlink=True)
+    if mesh and mesh.users == 0:
+        bpy.data.meshes.remove(mesh)
+
+
+def clear_damage(obj):
+    for m in damage_mods(obj):
+        obj.modifiers.remove(m)
+    for cutter in owned_cutters(obj):
+        # Duplicated sources may still reference a cutter owned by another object.
+        if not any(m.type == 'BOOLEAN' and m.object == cutter
+                   for other in bpy.data.objects for m in other.modifiers):
+            remove_cutter(cutter)
+
+
+def rng_for(obj, s):
+    salt = int.from_bytes(hashlib.blake2b(obj.name.encode(), digest_size=8).digest(), 'little') if s.unique_seed else 0
+    return random.Random(s.seed ^ salt)
+
+
+def basis(normal):
+    n = normal.normalized()
+    ref = Vector((0, 0, 1)) if abs(n.z) < .9 else Vector((0, 1, 0))
+    u = ref.cross(n).normalized()
+    v = n.cross(u).normalized()
+    return u, v
+
+
+def oriented_mesh(name, verts, faces):
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    mesh.update()
+    return mesh
+
+
+def crack_geometry(center, normal, direction, length, width, depth, s, rng):
+    """Closed triangular-section wedge. Longitudinal stations are monotonic."""
+    u = direction.normalized()
+    v = normal.cross(u).normalized()
+    count = s.segments + 1
+    verts = []
+    above = max(width, depth * .35)
+    for i in range(count):
+        t = i / (count - 1)
+        x = (t - .5) * length
+        y = rng.uniform(-1, 1) * s.jaggedness * min(length * .09, length / count * .7)
+        taper = s.tip_taper if i in (0, count - 1) else rng.uniform(.65, 1.2)
+        # The centre penetrates the face; endpoints taper to shallow narrow marks.
+        w = width * taper * .5
+        d = depth * taper
+        p = center + x*u + y*v
+        verts.extend((p - w*v + above*normal, p + w*v + above*normal, p - d*normal))
+    faces = [(0, 2, 1)]
+    for i in range(count - 1):
+        a, b = 3*i, 3*(i+1)
+        for j in range(3):
+            k = (j+1) % 3
+            # Triangulate the side surfaces: successive cross sections may twist.
+            faces.extend(((a+j, a+k, b+k), (a+j, b+k, b+j)))
+    end = 3*(count-1)
+    faces.append((end, end+1, end+2))
+    return verts, faces
+
+
+def path_wedge(start, end, normal, width, depth, segments, jaggedness, rng,
+               start_taper=.08, end_taper=.08, lightning=False):
+    """Closed V-section cutter with exact, non-jittered junctions."""
+    direction = end - start
+    length = direction.length
+    u = direction.normalized()
+    v = normal.cross(u).normalized()
+    width = min(width, length * .28)
+    above = max(width, depth * .35)
+    verts = []
+    polarity = rng.choice((-1, 1))
+    amplitude = min(length * (.20 if lightning else .09),
+                    length / segments * (1.6 if lightning else .65)) * jaggedness
+    for i in range(segments + 1):
+        t = i / segments
+        if i == 0:
+            taper, offset = start_taper, 0
+        elif i == segments:
+            taper, offset = end_taper, 0
+        else:
+            taper = rng.uniform(.75, 1.08)
+            if lightning:
+                offset = polarity * (-1)**i * rng.uniform(.65, 1.0) * amplitude
+            else:
+                offset = rng.uniform(-amplitude, amplitude)
+        p = start.lerp(end, t) + offset*v
+        w = width*taper*.5
+        d = depth*taper
+        verts.extend((p - w*v + above*normal, p + w*v + above*normal, p - d*normal))
+    faces = [(0, 2, 1)]
+    for i in range(segments):
+        a, b = 3*i, 3*(i+1)
+        for j in range(3):
+            k = (j+1) % 3
+            faces.extend(((a+j, a+k, b+k), (a+j, b+k, b+j)))
+    end_idx = 3*segments
+    faces.append((end_idx, end_idx+1, end_idx+2))
+    return verts, faces
+
+
+def branching_geometry(center, normal, direction, length, width, depth, s, rng):
+    """Recursive binary tree of overlapping closed V-wedges.
+
+    Each junction overlaps within the solid instead of merely touching at an edge.
+    A separate Exact Boolean per path avoids self-intersecting cutter meshes.
+    """
+    iterations = s.branch_iterations
+    decay = s.branch_length_falloff
+    thickness = s.branch_thickness_falloff
+    trunk_length = length / sum(decay**i for i in range(iterations + 1))
+    start = center - direction * (length * .47)
+    result = []
+
+    def grow(p, heading, level, path_length, w, d):
+        tip = p + heading*path_length
+        splits = level < iterations and (s.branch_probability >= 1 or rng.random() < s.branch_probability)
+        # Branch cutters extend back into their parent cut to join solidly.
+        overlap = min(w*1.05, path_length*.20)
+        a = p - heading*overlap if level else p
+        b = tip + heading*overlap*.6 if splits else tip
+        segments = max(2, round(s.segments*(.74**level)))
+        result.append(("Y Trunk" if level == 0 else f"Y Branch {level}",
+                       path_wedge(a, b, normal, w, d, segments, s.jaggedness,
+                                  rng, .90 if level else s.tip_taper, .95 if splits else s.tip_taper)))
+        if splits:
+            side = normal.cross(heading).normalized()
+            for sign in (-1, 1):
+                angle = min(math.radians(85), s.branch_angle * rng.uniform(1-s.branch_angle_variation, 1+s.branch_angle_variation)) * sign
+                child = (math.cos(angle)*heading + math.sin(angle)*side).normalized()
+                grow(tip, child, level+1, path_length*decay*rng.uniform(.87, 1.08),
+                     w*thickness, d*thickness)
+
+    grow(start, direction, 0, trunk_length, width, depth)
+    return result
+
+
+def chip_geometry(center, normal, radius, depth_factor, rng, kind):
+    """Faceted convex-ish cutter: distorted icosahedron with a local surface basis."""
+    bm = bmesh.new()
+    try:
+        bmesh.ops.create_icosphere(bm, subdivisions=1, radius=1.0)
+        bm.verts.index_update()
+        u, v = basis(normal)
+        angle = rng.uniform(0, math.tau)
+        a = math.cos(angle)*u + math.sin(angle)*v
+        b = normal.cross(a).normalized()
+        sx = radius*rng.uniform(.85, 1.25)
+        sy = radius*rng.uniform(.5, .95)
+        sz = radius*depth_factor
+        if kind == "Edge":
+            sx *= 1.25
+        if kind == "Pit":
+            sz *= .55
+        # Centre on/outside the surface to remove a shallow angular fragment.
+        origin = center + normal * sz * (.35 if kind == "Pit" else .15)
+        verts = []
+        for vert in bm.verts:
+            p = vert.co
+            k = rng.uniform(.85, 1.12)
+            verts.append(origin + k*(a*p.x*sx + b*p.y*sy + normal*p.z*sz))
+        faces = [tuple(v.index for v in f.verts) for f in bm.faces]
+        return verts, faces
+    finally:
+        bm.free()
+
+
+def add_cutter(obj, kind, geometry, material_index, context):
+    mesh = oriented_mesh("SW " + kind, *geometry)
+    cutter = bpy.data.objects.new("SW " + obj.name + " | " + kind, mesh)
+    try:
+        collection = obj.users_collection[0] if obj.users_collection else context.collection
+        collection.objects.link(cutter)
+        cutter[TAG] = True
+        cutter.parent = obj
+        cutter.matrix_parent_inverse = Matrix.Identity(4)
+        cutter.matrix_basis = Matrix.Identity(4)
+        cutter.display_type = 'WIRE'
+        cutter.hide_render = True
+        if hasattr(cutter, "visible_camera"):
+            cutter.visible_camera = False
+        for mat in obj.data.materials:
+            mesh.materials.append(mat)
+        if len(mesh.materials):
+            for face in mesh.polygons:
+                face.material_index = material_index
+        mod = obj.modifiers.new(PREFIX + kind, 'BOOLEAN')
+        mod.operation = 'DIFFERENCE'
+        mod.solver = 'EXACT'
+        if kind.startswith('Wrapped'):
+            mod.use_self = True
+        mod.object = cutter
+        if hasattr(mod, 'material_mode'):
+            mod.material_mode = 'INDEX'
+        cutter.hide_set(True, view_layer=context.view_layer)
+        return cutter
+    except Exception:
+        for mod in damage_mods(obj):
+            if mod.object == cutter:
+                obj.modifiers.remove(mod)
+        remove_cutter(cutter)
+        raise
+
+
+def face_allowed(face, s):
+    z = face.normal.z
+    return (s.surface_filter == 'ALL' or
+            s.surface_filter == 'WALLS' and abs(z) <= .5 or
+            s.surface_filter == 'TOP' and z > .5 or
+            s.surface_filter == 'BOTTOM' and z < -.5)
+
+
+def scatter_roots(bm, faces, s, rng, stats=None):
+    """Area-weighted triangle sampling with spatial hash rejection (3D spacing).
+
+    Supports several cracks on large faces and disconnected closed solids in one mesh.
+    """
+    allowed = set(faces)
+    triangles, weights = [], []
+    for loops in bm.calc_loop_triangles():
+        f = loops[0].face
+        if f not in allowed:
+            continue
+        a, b, c = (loop.vert.co.copy() for loop in loops)
+        area = (b-a).cross(c-a).length*.5
+        if area > 1e-12:
+            triangles.append((f, a, b, c))
+            weights.append(area)
+    if not triangles:
+        if stats is not None:
+            stats["no_surfaces"] = True
+        return []
+    raw_requested = s.cracks if s.count_mode == 'COUNT' else round(sum(weights)*s.scatter_density)
+    requested = max(0, min(64, raw_requested))
+    if stats is not None:
+        stats["requested"] = raw_requested
+        stats["root_cap"] = raw_requested > 64
+    if not requested:
+        return []
+    spacing = s.scatter_spacing
+    cells = {}
+    placed = []
+    cumulative = []
+    total = 0
+    for weight in weights:
+        total += weight
+        cumulative.append(total)
+    # Bounded attempts so heavy spacing cannot stall the UI.
+    for _ in range(max(128, requested*100)):
+        f, a, b, c = rng.choices(triangles, cum_weights=cumulative, k=1)[0]
+        u = math.sqrt(rng.random())
+        v = rng.random()
+        p = (1-u)*a + u*(1-v)*b + u*v*c
+        if spacing > 1e-8:
+            cell = tuple(math.floor(x/spacing) for x in p)
+            near = False
+            for dx in (-1,0,1):
+                for dy in (-1,0,1):
+                    for dz in (-1,0,1):
+                        near = near or any((p-q).length_squared < spacing**2 for q in cells.get(
+                            (cell[0]+dx,cell[1]+dy,cell[2]+dz), ()))
+            if near:
+                continue
+            cells.setdefault(cell, []).append(p)
+        placed.append((f,p))
+        if len(placed) >= requested:
+            break
+    if stats is not None:
+        stats["spacing_limited"] = len(placed) < requested
+    return placed
+
+
+def plan_damage(obj, s, stats=None):
+    """Generate local-space cutter geometry from the base mesh without editing it."""
+    rng = rng_for(obj, s)
+    bm = bmesh.new()
+    result = []
+    try:
+        bm.from_mesh(obj.data)
+        bm.normal_update()
+        if len(bm.faces) == 0:
+            raise ValueError("Mesh has no faces")
+        if any(not e.is_manifold for e in bm.edges):
+            raise ValueError("Mesh must be a closed, manifold solid (no open boundaries)")
+        coords = [v.co for v in bm.verts]
+        dims = [max(p[i] for p in coords)-min(p[i] for p in coords) for i in range(3)]
+        size = min(dims)
+        if size < 1e-6:
+            raise ValueError("Mesh has zero thickness")
+        # Restrict tiny faces (e.g. bevels) from surface damage placement.
+        faces = [f for f in bm.faces if f.calc_area() > size*size*.005 and f.normal.length > 0]
+        faces = faces or [f for f in bm.faces if f.calc_area() > 1e-12]
+        areas = [f.calc_area() for f in faces]
+        if not faces:
+            raise ValueError("No valid faces")
+        sharp = []
+        for e in bm.edges:
+            if e.is_manifold and e.calc_length() > size*.005 and e.calc_face_angle(0) >= s.sharp_angle:
+                sharp.append(e)
+        sharp_set = set(sharp)
+        corners = [v for v in bm.verts if sum(e in sharp_set for e in v.link_edges) >= 3]
+        # Fallback for bevelled meshes: prefer vertices incident to two sharp edges.
+        if not corners:
+            corners = [v for v in bm.verts if sum(e in sharp_set for e in v.link_edges) >= 2]
+        rng.shuffle(corners)
+        edge_pool = list(sharp)
+        face_pool = list(faces)
+
+        def choose_face():
+            nonlocal face_pool
+            if not face_pool:
+                face_pool = list(faces)
+            f = rng.choices(face_pool, weights=[q.calc_area() for q in face_pool], k=1)[0]
+            face_pool.remove(f)
+            return f
+
+        # Surface placement considers the entire mesh rather than one block at a time.
+        crack_faces = [f for f in faces if face_allowed(f, s)]
+        if s.distribution == 'SPACED':
+            roots = scatter_roots(bm, crack_faces, s, rng, stats)
+        else:
+            def face_roots():
+                pool = list(crack_faces)
+                for _ in range(s.cracks if crack_faces else 0):
+                    if not pool:
+                        pool = list(crack_faces)
+                    f = rng.choices(pool, weights=[q.calc_area() for q in pool], k=1)[0]
+                    pool.remove(f)
+                    center = f.calc_center_median().copy()
+                    vertex = rng.choice(list(f.verts)).co
+                    yield f, center.lerp(vertex, rng.uniform(.02, .3))
+            roots = face_roots()
+            if stats is not None:
+                stats["requested"] = s.cracks
+                stats["no_surfaces"] = not crack_faces
+        root_count = 0
+        walker = SurfaceWalker(bm) if s.path_mode == 'WRAP' else None
+        for f, center in roots:
+            n = f.normal.copy().normalized()
+            u, v = basis(n)
+            theta = s.direction_angle + rng.uniform(-math.pi, math.pi)*s.direction_variation
+            direction = math.cos(theta)*u + math.sin(theta)*v
+            projections = [(vert.co-center).dot(direction) for vert in f.verts]
+            span = max(projections) - min(projections)
+            variation = rng.uniform(1-s.length_variation, 1+s.length_variation)
+            if s.size_mode == 'ABSOLUTE':
+                length = max(.0001, s.length_units*variation)
+                width, depth = s.width_units, s.depth_units
+            else:
+                length = max(size*.04, span*s.crack_length*variation)
+                width, depth = size*s.crack_width, size*s.crack_depth
+            width = min(width, length*.25)
+            kind = s.crack_type
+            if kind == 'RANDOM':
+                kind = rng.choice(('STRESS', 'Y', 'LIGHTNING'))
+            if walker is not None:
+                paths = wrapped_paths(walker, f, center, direction, length, width, depth, s, rng, kind)
+                if not paths:
+                    continue
+            elif kind == 'Y':
+                paths = branching_geometry(center, n, direction, length, width, depth, s, rng)
+            elif kind == 'LIGHTNING':
+                paths = [("Lightning", path_wedge(center-direction*length*.5,
+                              center+direction*length*.5, n, width, depth,
+                              s.segments, s.jaggedness, rng, s.tip_taper, s.tip_taper, lightning=True))]
+            else:
+                paths = [("Crack", crack_geometry(center, n, direction, length, width,
+                              depth, s, rng))]
+            if len(result) + len(paths) > 128:
+                if stats is not None:
+                    stats["path_cap"] = True
+                break
+            result.extend(paths)
+            root_count += 1
+        if stats is not None:
+            stats["roots"] = root_count
+            stats["paths"] = len(result)
+
+        for vert in corners[:s.corner_chips]:
+            n = vert.normal.copy()
+            if n.length < .001:
+                continue
+            result.append(("Corner", chip_geometry(vert.co.copy(), n.normalized(),
+                          size*s.chip_size*rng.uniform(.7, 1.3), s.chip_depth, rng, "Corner")))
+
+        for _ in range(min(s.edge_chips, len(edge_pool))):
+            e = rng.choices(edge_pool, weights=[q.calc_length() for q in edge_pool], k=1)[0]
+            edge_pool.remove(e)
+            p = e.verts[0].co.lerp(e.verts[1].co, rng.uniform(.2, .8))
+            n = sum((f.normal for f in e.link_faces), Vector())
+            if n.length < .001:
+                continue
+            radius = min(size*s.chip_size*rng.uniform(.65, 1.2), e.calc_length()*.45)
+            result.append(("Edge", chip_geometry(p, n.normalized(), radius, s.chip_depth, rng, "Edge")))
+
+        for _ in range(s.pits):
+            f = choose_face()
+            p = f.calc_center_median().lerp(rng.choice(list(f.verts)).co, rng.uniform(.1, .5))
+            radius = min(size*s.pit_size*rng.uniform(.7, 1.2), math.sqrt(f.calc_area())*.35)
+            result.append(("Pit", chip_geometry(p, f.normal.normalized(), radius, s.chip_depth, rng, "Pit")))
+        return result
+    finally:
+        bm.free()
+
+
+def generate(obj, settings, context, report=None):
+    stats = {}
+    geometry = plan_damage(obj, settings, stats)
+    material_index = min(max(0, settings.cut_material-1), max(0, len(obj.data.materials)-1))
+    # Plan before removing the previous result, and stage new modifiers first.
+    old_mods = damage_mods(obj)
+    old_cutters = owned_cutters(obj)
+    new_cutters = []
+    old_visibility = [(m, m.show_viewport) for m in old_mods]
+    try:
+        # Evaluate only the new cuts, not both generations at once. Keep the
+        # previous live result if an extreme setting empties the entire mesh.
+        for m, _ in old_visibility:
+            m.show_viewport = False
+        for kind, geo in geometry:
+            new_cutters.append(add_cutter(obj, kind, geo, material_index, context))
+        context.view_layer.update()
+        if new_cutters:
+            evaluated = obj.evaluated_get(context.evaluated_depsgraph_get()).data
+            if not evaluated.polygons:
+                raise ValueError("Damage would produce an empty mesh. Reduce width, depth or length; previous damage kept.")
+            if settings.path_mode == 'WRAP':
+                check = bmesh.new()
+                try:
+                    check.from_mesh(evaluated)
+                    stats["nonmanifold"] = sum(not e.is_manifold for e in check.edges)
+                finally:
+                    check.free()
+    except Exception:
+        for m, visible in old_visibility:
+            m.show_viewport = visible
+        for m in damage_mods(obj):
+            if m.object in new_cutters:
+                obj.modifiers.remove(m)
+        for cutter in new_cutters:
+            remove_cutter(cutter)
+        raise
+    for m in old_mods:
+        obj.modifiers.remove(m)
+    for cutter in old_cutters:
+        if not any(m.type == 'BOOLEAN' and m.object == cutter
+                   for other in bpy.data.objects for m in other.modifiers):
+            remove_cutter(cutter)
+    context.view_layer.update()
+    if report:
+        reasons = []
+        if stats.get("no_surfaces"):
+            reasons.append("no eligible crack surfaces")
+        if stats.get("root_cap"):
+            reasons.append("64-root cap")
+        if stats.get("spacing_limited"):
+            reasons.append("minimum spacing")
+        if stats.get("path_cap"):
+            reasons.append("128-path cap")
+        if reasons:
+            report({'WARNING'}, f"{obj.name}: placed {stats.get('roots', 0)} crack roots ({', '.join(reasons)})")
+        if stats.get("nonmanifold"):
+            report({'WARNING'}, f"{obj.name}: {stats['nonmanifold']} non-manifold edges in result. Reduce overlapping damage or try another seed before baking.")
+    return len(new_cutters)
+
+
+class SW_Operator:
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and valid_target(context.active_object)
+
+
+class STONEWRIGHT_OT_generate(SW_Operator, bpy.types.Operator):
+    bl_idname = "stonewright.generate"
+    bl_label = "Generate / Refresh Damage"
+    bl_options = {'REGISTER', 'UNDO'}
+    batch: BoolProperty(default=False, options={'HIDDEN'})
+
+    def execute(self, context):
+        active = context.active_object
+        settings = active.stonewright
+        targets = [o for o in context.selected_objects if valid_target(o)] if self.batch else [active]
+        total = 0
+        failures = []
+        completed = 0
+        for obj in targets:
+            try:
+                total += generate(obj, settings, context, self.report)
+                if obj != active:
+                    for key in SETTINGS:
+                        setattr(obj.stonewright, key, getattr(settings, key))
+                completed += 1
+            except Exception as exc:
+                failures.append(f"{obj.name}: {exc}")
+        if failures:
+            self.report({'WARNING'}, "; ".join(failures))
+        if completed:
+            self.report({'INFO'}, f"Generated {total} cutters on {completed} object(s)")
+            return {'FINISHED'}
+        return {'CANCELLED'}
+
+
+class STONEWRIGHT_OT_preset(SW_Operator, bpy.types.Operator):
+    bl_idname = "stonewright.preset"
+    bl_label = "Damage Preset"
+    bl_options = {'REGISTER', 'UNDO'}
+    preset: EnumProperty(items=[(k, k.title(), "") for k in PRESETS] + [("STRUCTURE", "Structure Scatter", "Area-weighted scattering with absolute crack dimensions")])
+
+    def execute(self, context):
+        settings = context.active_object.stonewright
+        if self.preset == 'STRUCTURE':
+            # Physical units keep cracks consistent across large meshes.
+            settings.distribution = 'SPACED'
+            settings.path_mode = 'WRAP'
+            settings.count_mode = 'DENSITY'
+            settings.scatter_density = .30
+            settings.scatter_spacing = 1.2
+            settings.size_mode = 'ABSOLUTE'
+            settings.length_units = 1.1
+            settings.width_units = .06
+            settings.depth_units = .08
+            settings.crack_type = 'RANDOM'
+            settings.branch_iterations = 2
+            settings.corner_chips = settings.edge_chips = settings.pits = 0
+        else:
+            settings.distribution = 'FACE'
+            settings.count_mode = 'COUNT'
+            settings.size_mode = 'RELATIVE'
+            for key, value in zip(PRESET_KEYS, PRESETS[self.preset]):
+                setattr(settings, key, value)
+        return {'FINISHED'}
+
+
+class STONEWRIGHT_OT_randomize(SW_Operator, bpy.types.Operator):
+    bl_idname = "stonewright.randomize"
+    bl_label = "New Seed and Refresh"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        s = context.active_object.stonewright
+        old = s.seed
+        s.seed = (old + random.SystemRandom().randrange(1, 2147483647)) % 2147483647
+        try:
+            generate(context.active_object, s, context, self.report)
+        except Exception as exc:
+            s.seed = old
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class STONEWRIGHT_OT_clear(SW_Operator, bpy.types.Operator):
+    bl_idname = "stonewright.clear"
+    bl_label = "Clear Damage"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        clear_damage(context.active_object)
+        return {'FINISHED'}
+
+
+class STONEWRIGHT_OT_cutters(SW_Operator, bpy.types.Operator):
+    bl_idname = "stonewright.cutters"
+    bl_label = "Show / Hide Cutters"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        cutters = owned_cutters(context.active_object)
+        hide = any(not c.hide_get(view_layer=context.view_layer) for c in cutters)
+        for c in cutters:
+            c.hide_set(hide, view_layer=context.view_layer)
+        return {'FINISHED'}
+
+
+class STONEWRIGHT_OT_bake(SW_Operator, bpy.types.Operator):
+    bl_idname = "stonewright.bake"
+    bl_label = "Create Baked Copy"
+    bl_description = "Copy the evaluated mesh (all enabled modifiers) without changing the source"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        obj = context.active_object
+        depsgraph = context.evaluated_depsgraph_get()
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = bpy.data.meshes.new_from_object(evaluated, preserve_all_data_layers=True, depsgraph=depsgraph)
+        if not mesh.polygons:
+            bpy.data.meshes.remove(mesh)
+            self.report({'ERROR'}, "Evaluated mesh is empty")
+            return {'CANCELLED'}
+        copy = bpy.data.objects.new(obj.name + "_Damaged", mesh)
+        (obj.users_collection[0] if obj.users_collection else context.collection).objects.link(copy)
+        copy.matrix_world = obj.matrix_world.copy()
+        for key in SETTINGS:
+            setattr(copy.stonewright, key, getattr(obj.stonewright, key))
+        # Leave source intact and visible; users can move or hide either object.
+        for selected in list(context.selected_objects):
+            selected.select_set(False)
+        copy.select_set(True)
+        context.view_layer.objects.active = copy
+        self.report({'INFO'}, "Baked copy created at source position; original kept")
+        return {'FINISHED'}
+
+
+class STONEWRIGHT_PT_panel(bpy.types.Panel):
+    bl_label = "LP Cracks Toolkit"
+    bl_idname = "STONEWRIGHT_PT_panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "LP Cracks Toolkit"
+
+    def draw(self, context):
+        layout = self.layout
+        obj = context.active_object
+        if context.mode != 'OBJECT' or not valid_target(obj):
+            layout.label(text="Select a solid mesh in Object Mode.", icon='INFO')
+            return
+        s = obj.stonewright
+        row = layout.row(align=True)
+        for key in PRESETS:
+            row.operator("stonewright.preset", text=key.title()).preset = key
+        layout.operator("stonewright.preset", text="Structure Scatter", icon="MOD_PARTICLES").preset = "STRUCTURE"
+        box = layout.box()
+        box.label(text="Variation", icon='FILE_REFRESH')
+        row = box.row(align=True)
+        row.prop(s, "seed")
+        row.operator("stonewright.randomize", text="", icon='FILE_REFRESH')
+        box.prop(s, "unique_seed")
+        box = layout.box()
+        box.label(text="Cracks")
+        box.prop(s, "crack_type")
+        placement = box.box()
+        placement.label(text="Surface Distribution")
+        placement.prop(s, "distribution")
+        placement.prop(s, "surface_filter")
+        if s.distribution == 'SPACED':
+            placement.prop(s, "count_mode", expand=True)
+            if s.count_mode == 'DENSITY':
+                placement.prop(s, "scatter_density", slider=True)
+            else:
+                placement.prop(s, "cracks", slider=True)
+            placement.prop(s, "scatter_spacing", slider=True)
+            placement.label(text="Spacing is per mesh; apply scale.")
+        else:
+            placement.prop(s, "cracks", slider=True)
+        shape = box.box()
+        shape.label(text="Crack Shape")
+        shape.prop(s, "path_mode")
+        if s.path_mode == 'WRAP':
+            shape.prop(s, "wrap_max_angle", slider=True)
+            shape.prop(s, "wrap_max_crossings", slider=True)
+            shape.label(text="Increase Length to reach edges.")
+        shape.prop(s, "size_mode")
+        keys = ("length_units", "width_units", "depth_units") if s.size_mode == 'ABSOLUTE' else ("crack_length", "crack_width", "crack_depth")
+        for key in keys:
+            shape.prop(s, key, slider=True)
+        for key in ("length_variation", "direction_angle", "direction_variation",
+                    "jaggedness", "segments", "tip_taper"):
+            shape.prop(s, key, slider=True)
+        if s.crack_type in {'Y', 'RANDOM'}:
+            branch = box.box()
+            branch.label(text="Recursive Branching")
+            for key in ("branch_iterations", "branch_angle", "branch_angle_variation",
+                        "branch_probability", "branch_length_falloff", "branch_thickness_falloff"):
+                branch.prop(s, key, slider=True)
+            paths = 2**(s.branch_iterations + 1) - 1
+            branch.label(text=f"Up to {paths} paths per Y fracture")
+            if s.crack_type == 'Y' and paths*s.cracks > 128 and not (s.distribution == 'SPACED' and s.count_mode == 'DENSITY'):
+                branch.label(text="Count limited by path budget", icon='INFO')
+        box = layout.box()
+        box.label(text="Chips & Broken Edges")
+        box.prop(s, "corner_chips", slider=True)
+        box.prop(s, "edge_chips", slider=True)
+        if s.corner_chips or s.edge_chips:
+            box.prop(s, "chip_size", slider=True)
+            box.prop(s, "chip_depth", slider=True)
+            box.prop(s, "sharp_angle", slider=True)
+        box = layout.box()
+        box.label(text="Surface Pits")
+        box.prop(s, "pits", slider=True)
+        if s.pits:
+            box.prop(s, "pit_size", slider=True)
+        layout.prop(s, "cut_material")
+        layout.operator("stonewright.generate", icon='MOD_BOOLEAN')
+        layout.operator("stonewright.generate", text="Generate Selected").batch = True
+        row = layout.row(align=True)
+        row.operator("stonewright.cutters", text="Cutters", icon='HIDE_OFF')
+        row.operator("stonewright.clear", text="Clear", icon='TRASH')
+        layout.operator("stonewright.bake", icon='DUPLICATE')
+        layout.label(text=f"{len(damage_mods(obj))} active cuts", icon='INFO')
+        layout.label(text="Change settings, then Refresh.")
+
+
+classes = (STONEWRIGHT_Settings, STONEWRIGHT_OT_generate, STONEWRIGHT_OT_preset,
+           STONEWRIGHT_OT_randomize, STONEWRIGHT_OT_clear, STONEWRIGHT_OT_cutters,
+           STONEWRIGHT_OT_bake, STONEWRIGHT_PT_panel)
+
+
+def register():
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    bpy.types.Object.stonewright = PointerProperty(type=STONEWRIGHT_Settings)
+
+
+def unregister():
+    del bpy.types.Object.stonewright
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
+
+
+if __name__ == "__main__":
+    register()
