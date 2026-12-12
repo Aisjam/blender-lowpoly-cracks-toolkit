@@ -1,7 +1,7 @@
 bl_info = {
     "name": "LP Cracks Toolkit",
     "author": "Aisjam",
-    "version": (0, 3, 2),
+    "version": (0, 3, 3),
     "blender": (4, 2, 0),
     "location": "3D View > Sidebar > LP Cracks Toolkit",
     "description": "Seeded, editable stone cracks, chips and surface damage",
@@ -30,7 +30,7 @@ SETTINGS = (
     "crack_length", "crack_width", "crack_depth",
     "path_mode", "wrap_max_angle", "wrap_max_crossings",
     "jaggedness", "segments", "corner_chips", "edge_chips", "chip_size",
-    "chip_depth", "pits", "pit_size", "sharp_angle", "cut_material", "preserve_source_faults",
+    "chip_depth", "pits", "pit_size", "sharp_angle", "cut_material", "preserve_source_faults", "boolean_solver", "validation_mode",
 )
 PRESETS = {
     "LIGHT": (1, .65, .025, .035, .35, 5, 2, 2, .075, .65, 0, .09),
@@ -128,7 +128,21 @@ class STONEWRIGHT_Settings(bpy.types.PropertyGroup):
                               description="Zero = first material; otherwise use the indicated 1-based existing material slot")
     preserve_source_faults: BoolProperty(
         name="Preserve Existing Openings", default=True,
-        description="Allow pre-existing open edges or inconsistent face winding only if damage adds no new topology faults")
+        description="Allow existing open edges in the source. In Repair mode retain them only when the damage adds no new faults")
+    boolean_solver: EnumProperty(
+        name="Boolean Solver", default='FLOAT',
+        items=[
+            ('FLOAT', "Float / Fast", "Fast floating-point Boolean; called Fast in older Blender versions"),
+            ('EXACT', "Exact", "Robust general-purpose solver, slower on large stacks"),
+            ('MANIFOLD', "Manifold", "Fast solver for manifold solids, when available in the installed Blender version"),
+        ])
+    validation_mode: EnumProperty(
+        name="Validation", default='OFF',
+        items=[
+            ('OFF', "Off (Fast)", "Generate all planned cutters without inspecting or retrying each Boolean"),
+            ('REPORT', "Report Only", "Check the final result once and report problems without dropping cuts"),
+            ('REPAIR', "Repair (Slow)", "Validate cutter meshes, retry failed cuts and skip cuts that introduce new faults"),
+        ])
 
 
 
@@ -504,9 +518,30 @@ def solid_parts(kind, geometry, context):
     return result
 
 
-def add_cutter(obj, kind, geometry, material_index, context):
+def available_solvers():
+    """Read the host Blender's actual Boolean solver identifiers."""
+    return {item.identifier for item in bpy.types.BooleanModifier.bl_rna.properties['solver'].enum_items}
+
+
+def resolve_solver(requested):
+    available = available_solvers()
+    fast = 'FLOAT' if 'FLOAT' in available else 'FAST' if 'FAST' in available else 'EXACT'
+    if requested == 'FLOAT':
+        return fast
+    if requested in available:
+        return requested
+    return fast
+
+
+def configure_solver(mod, solver, kind):
+    mod.solver = solver
+    if solver == 'EXACT' and kind.startswith('Wrapped'):
+        mod.use_self = True
+
+
+def add_cutter(obj, kind, geometry, material_index, context, *, solver='EXACT', validate=True):
     mesh = oriented_mesh("SW " + kind, *geometry)
-    if mesh_issue_count(mesh):
+    if validate and mesh_issue_count(mesh):
         bpy.data.meshes.remove(mesh)
         raise InvalidCutter(f"{kind} did not form a closed volume")
     cutter = bpy.data.objects.new("SW " + obj.name + " | " + kind, mesh)
@@ -528,9 +563,7 @@ def add_cutter(obj, kind, geometry, material_index, context):
                 face.material_index = material_index
         mod = obj.modifiers.new(PREFIX + kind, 'BOOLEAN')
         mod.operation = 'DIFFERENCE'
-        mod.solver = 'EXACT'
-        if kind.startswith('Wrapped'):
-            mod.use_self = True
+        configure_solver(mod, solver, kind)
         mod.object = cutter
         if hasattr(mod, 'material_mode'):
             mod.material_mode = 'INDEX'
@@ -622,9 +655,10 @@ def plan_damage(obj, s, stats=None, *, source_mesh=None, allow_open=False):
         bm.normal_update()
         if len(bm.faces) == 0:
             raise ValueError("Mesh has no faces")
-        if not allow_open and any(not e.is_manifold for e in bm.edges):
+        faulty_winding = any(not e.is_manifold or not e.is_contiguous for e in bm.edges)
+        if faulty_winding and not allow_open:
             raise ValueError("Mesh must be a closed solid. Use Repair Solid Copy or enable Preserve Existing Openings.")
-        if allow_open:
+        if faulty_winding and allow_open:
             bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
             bm.normal_update()
         coords = [v.co for v in bm.verts]
@@ -751,6 +785,11 @@ def plan_damage(obj, s, stats=None, *, source_mesh=None, allow_open=False):
 def generate(obj, settings, context, report=None):
     stats = {}
     geometry = []
+    solver = resolve_solver(settings.boolean_solver)
+    validation = settings.validation_mode
+    strict = validation == 'REPAIR'
+    if settings.boolean_solver == 'MANIFOLD' and solver != 'MANIFOLD' and report:
+        report({'WARNING'}, f"Manifold is unavailable in this Blender version; using {solver} instead.")
     material_index = min(max(0, settings.cut_material-1), max(0, len(obj.data.materials)-1))
     # Plan before removing the previous result, and stage new modifiers first.
     old_mods = damage_mods(obj)
@@ -763,21 +802,28 @@ def generate(obj, settings, context, report=None):
         # previous live result if an extreme setting empties the entire mesh.
         for m, _ in old_visibility:
             m.show_viewport = False
-        context.view_layer.update()
-        source = obj.evaluated_get(context.evaluated_depsgraph_get()).data
-        baseline, tolerance, has_volume = mesh_faults(source)
-        if not has_volume:
-            raise ValueError("Source has no usable enclosed volume. Fix face winding or add Solidify to a flat surface; try Repair Solid Copy.")
-        if baseline and not settings.preserve_source_faults:
-            raise ValueError(f"Source has {sum(baseline.values())} pre-existing edge/winding faults. Use Repair Solid Copy or enable Preserve Existing Openings.")
-        # Existing modifiers may create a solid from a plane or change surface
-        # positions. Plan on their evaluated mesh, before LP Cracks modifiers.
-        placement_mesh = source if any(m not in old_mods and m.show_viewport for m in obj.modifiers) else obj.data
-        geometry = plan_damage(obj, settings, stats, source_mesh=placement_mesh,
-                               allow_open=bool(baseline))
-        stats["source_faults"] = sum(baseline.values())
+        # Fast mode does not evaluate the old modifier stack or run mesh-fault
+        # checks. Only evaluate a source when another enabled modifier actually
+        # changes its geometry (e.g. Solidify).
+        has_existing = any(m not in old_mods and m.show_viewport for m in obj.modifiers)
+        if has_existing:
+            context.view_layer.update()
+            source = obj.evaluated_get(context.evaluated_depsgraph_get()).data
+        else:
+            source = obj.data
+        baseline, tolerance = Counter(), None
+        if validation != 'OFF':
+            baseline, tolerance, has_volume = mesh_faults(source)
+            if strict and not has_volume:
+                raise ValueError("Source has no usable enclosed volume. Fix face winding or add Solidify to a flat surface; try Repair Solid Copy.")
+            if strict and baseline and not settings.preserve_source_faults:
+                raise ValueError(f"Source has {sum(baseline.values())} pre-existing edge/winding faults. Use Repair Solid Copy or enable Preserve Existing Openings.")
+            stats["source_faults"] = sum(baseline.values())
+        geometry = plan_damage(obj, settings, stats, source_mesh=source,
+                               allow_open=settings.preserve_source_faults)
         def remember_cutter(kind, geo):
-            cutter = add_cutter(obj, kind, geo, material_index, context)
+            cutter = add_cutter(obj, kind, geo, material_index, context,
+                                solver=solver, validate=strict)
             new_cutters.append(cutter)
             geometry_by_cutter[cutter] = (kind, geo)
 
@@ -794,8 +840,7 @@ def generate(obj, settings, context, report=None):
                     except InvalidCutter:
                         pass
                 stats["rejected"] = stats.get("rejected", 0) + 1
-        context.view_layer.update()
-        if new_cutters:
+        if new_cutters and validation != 'OFF':
             def evaluated_issues():
                 context.view_layer.update()
                 evaluated = obj.evaluated_get(context.evaluated_depsgraph_get()).data
@@ -803,7 +848,10 @@ def generate(obj, settings, context, report=None):
                     return new_mesh_faults(evaluated, baseline, tolerance)
                 return mesh_issue_count(evaluated, check_vertices=False)
 
-            if evaluated_issues():
+            faulty_result = evaluated_issues()
+            if faulty_result and not strict:
+                stats["reported_faults"] = True
+            elif strict and faulty_result:
                 # Find the Boolean(s) introducing an open or non-manifold cut;
                 # preserve all the valid cuts instead of accepting visible holes.
                 cutter_set = set(new_cutters)
@@ -824,6 +872,7 @@ def generate(obj, settings, context, report=None):
                         # Exact solver's more robust hole-tolerant path is
                         # slower; only turn it on for a failing individual cut.
                         if hasattr(m, "use_hole_tolerant"):
+                            configure_solver(m, 'EXACT', geometry_by_cutter[m.object][0])
                             m.use_hole_tolerant = True
                             if not evaluated_issues():
                                 return
@@ -880,7 +929,10 @@ def generate(obj, settings, context, report=None):
         if not any(m.type == 'BOOLEAN' and m.object == cutter
                    for other in bpy.data.objects for m in other.modifiers):
             remove_cutter(cutter)
-    context.view_layer.update()
+    # Blender will evaluate the final stack for display after the operator.
+    # Do not force a second full stack evaluation in the fast path.
+    if validation != 'OFF':
+        context.view_layer.update()
     if report:
         reasons = []
         if stats.get("no_surfaces"):
@@ -893,8 +945,10 @@ def generate(obj, settings, context, report=None):
             reasons.append("128-path cap")
         if reasons:
             report({'WARNING'}, f"{obj.name}: placed {stats.get('roots', 0)} crack roots ({', '.join(reasons)})")
+        if stats.get("reported_faults"):
+            report({'WARNING'}, f"{obj.name}: result has new edge/winding faults. All planned cuts were retained (Report Only).")
         if stats.get("source_faults"):
-            report({'WARNING'}, f"{obj.name}: source has {stats['source_faults']} pre-existing edge/winding faults; damage adds none. Repair Solid Copy can clean the source.")
+            report({'WARNING'}, f"{obj.name}: source has {stats['source_faults']} pre-existing edge/winding faults. Repair Solid Copy can clean the source.")
         if stats.get("rejected"):
             report({'WARNING'}, f"{obj.name}: skipped {stats['rejected']} cutter(s) that would add invalid geometry.")
     return len(new_cutters)
@@ -1077,7 +1131,8 @@ class STONEWRIGHT_OT_bake(SW_Operator, bpy.types.Operator):
             bpy.data.meshes.remove(mesh)
             self.report({'ERROR'}, "Evaluated mesh is empty")
             return {'CANCELLED'}
-        if damage_mods(obj) and mesh_issue_count(mesh, check_vertices=False):
+        validation = obj.stonewright.validation_mode
+        if validation != 'OFF' and damage_mods(obj) and mesh_issue_count(mesh, check_vertices=False):
             allowed = False
             if obj.stonewright.preserve_source_faults:
                 base = base_mesh_without_damage(obj, context)
@@ -1086,11 +1141,11 @@ class STONEWRIGHT_OT_bake(SW_Operator, bpy.types.Operator):
                     allowed = has_volume and not new_mesh_faults(mesh, faults, tolerance)
                 finally:
                     bpy.data.meshes.remove(base)
-            if not allowed:
+            if not allowed and validation == 'REPAIR':
                 bpy.data.meshes.remove(mesh)
                 self.report({'ERROR'}, "Damage adds open or non-manifold edges. Refresh damage or use Repair Solid Copy before baking.")
                 return {'CANCELLED'}
-            self.report({'WARNING'}, "Baked copy retains pre-existing source openings; not a watertight solid.")
+            self.report({'WARNING'}, "Baked copy has open or non-manifold edges; not a watertight solid.")
         copy = bpy.data.objects.new(obj.name + "_Damaged", mesh)
         (obj.users_collection[0] if obj.users_collection else context.collection).objects.link(copy)
         copy.matrix_world = obj.matrix_world.copy()
@@ -1184,6 +1239,14 @@ class STONEWRIGHT_PT_panel(bpy.types.Panel):
         if s.pits:
             box.prop(s, "pit_size", slider=True)
         layout.prop(s, "cut_material")
+        safety = layout.box()
+        safety.label(text="Boolean & Validation", icon='MOD_BOOLEAN')
+        safety.prop(s, "boolean_solver")
+        if s.boolean_solver == 'MANIFOLD' and 'MANIFOLD' not in available_solvers():
+            safety.label(text="Manifold unavailable; using Float/Fast.", icon='INFO')
+        safety.prop(s, "validation_mode")
+        if s.validation_mode == 'OFF':
+            safety.label(text="All planned cuts retained.")
         safety = layout.box()
         safety.label(text="Source Geometry", icon='MESH_DATA')
         safety.prop(s, "preserve_source_faults")

@@ -21,6 +21,8 @@ def cube(name):
     bpy.ops.mesh.primitive_cube_add()
     obj=bpy.context.object
     obj.name=name
+    obj.stonewright.boolean_solver="EXACT"
+    obj.stonewright.validation_mode="REPAIR"
     return obj
 
 bpy.ops.object.select_all(action='SELECT')

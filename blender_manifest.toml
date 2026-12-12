@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "lp_cracks_toolkit"
-version = "0.3.2"
+version = "0.3.3"
 name = "LP Cracks Toolkit"
 tagline = "Generate low-poly cracks, chips and stone damage"
 maintainer = "Aisjam"

@@ -14,6 +14,8 @@ def reset():
 
 def configure(obj):
     s = obj.stonewright
+    s.boolean_solver = "EXACT"
+    s.validation_mode = "REPAIR"
     s.unique_seed = False
     s.seed = 3
     s.cracks = 1

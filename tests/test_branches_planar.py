@@ -14,7 +14,7 @@ def metrics(obj):
     return out
 
 obj=bpy.context.object
-s=obj.stonewright;s.path_mode="PLANAR"
+s=obj.stonewright;s.boolean_solver="EXACT";s.validation_mode="REPAIR";s.path_mode="PLANAR"
 s.unique_seed=False
 s.cracks=1
 s.corner_chips=0

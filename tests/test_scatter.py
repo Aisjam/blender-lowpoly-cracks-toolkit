@@ -9,6 +9,8 @@ obj=bpy.context.object
 obj.dimensions=(8,1.2,5)
 bpy.ops.object.transform_apply(location=False,rotation=False,scale=True)
 s=obj.stonewright
+s.boolean_solver="EXACT"
+s.validation_mode="REPAIR"
 s.unique_seed=False
 s.distribution='SPACED'; s.crack_type='RANDOM'; s.cracks=18
 s.scatter_spacing=1.0; s.surface_filter='WALLS'

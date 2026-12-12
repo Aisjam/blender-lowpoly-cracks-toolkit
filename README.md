@@ -1,6 +1,6 @@
 # LP Cracks Toolkit
 
-Version 0.3.2 | Created by [Aisjam](https://aisjam.com.au/)
+Version 0.3.3 | Created by [Aisjam](https://aisjam.com.au/)
 
 LP Cracks Toolkit generates stress cracks, recursive Y fractures, lightning cracks, chipped corners, damaged edges and surface pits on existing solid meshes. It uses seeded Boolean cutters, not textures, sculpting or displacement. The original mesh remains unchanged until you choose to bake a copy.
 
@@ -8,7 +8,7 @@ LP Cracks Toolkit generates stress cracks, recursive Y fractures, lightning crac
 
 Blender 4.2 or newer. Tested in Blender 4.3.2.
 
-**[Download LP_Cracks_Toolkit_0.3.2.zip](https://github.com/Aisjam/blender-lowpoly-cracks-toolkit/raw/refs/heads/main/releases/LP_Cracks_Toolkit_0.3.2.zip)**. Install this ZIP directly; the GitHub source archive is not the recommended extension installer.
+**[Download LP_Cracks_Toolkit_0.3.3.zip](https://github.com/Aisjam/blender-lowpoly-cracks-toolkit/raw/refs/heads/main/releases/LP_Cracks_Toolkit_0.3.3.zip)**. Install this ZIP directly; the GitHub source archive is not the recommended extension installer.
 
 This is the continuation of Stonewright v0.3.0. Uninstall or disable the former add-on before enabling LP Cracks Toolkit; legacy operator IDs and saved object settings are retained to preserve compatibility with existing scenes.
 
@@ -104,7 +104,7 @@ Use a simple closed block as the source; avoid unnecessary subdivisions before d
 - Pits use shallow faceted volume cutters.
 - The original base mesh determines placement; Boolean modifiers are appended after existing modifiers. For a heavily altered base, bake the shape-changing modifiers before generating damage.
 - Counts are requested maxima, not guaranteed visible marks. Cuts can overlap or extend beyond the mesh. Corner and edge counts depend on detected topology. Each root may generate several separate Boolean paths.
-- Works best on outward-facing, closed architectural solids. Surface-following mode traces triangulated source faces with mitered V-groove sections and Exact Boolean self-intersection handling. Concave shapes, sharp vertices, thin shells, extreme widths or dense intersecting cuts can still challenge Boolean evaluation. Since v0.3.1, cutter volumes are checked before use, the evaluated damage is checked in both path modes, failing cuts are retried with more robust Boolean settings and repaired solid spans where possible, and any remaining hole-producing cuts are skipped. New open or non-manifold edges prevent baking; if no valid cut remains, the previous damage is restored. This does not prevent intentional through-cuts where the requested depth exceeds the local wall thickness.
+- Works best on outward-facing, closed architectural solids. Surface-following mode traces triangulated source faces with mitered V-groove sections and Exact Boolean self-intersection handling. Concave shapes, sharp vertices, thin shells, extreme widths or dense intersecting cuts can still challenge Boolean evaluation. When Repair validation is enabled, cutter volumes and the evaluated damage are checked, failing cuts are retried with more robust Boolean settings and repaired solid spans where possible, and any remaining hole-producing cuts are skipped. New open or non-manifold edges prevent baking; if no valid cut remains, the previous damage is restored. This does not prevent intentional through-cuts where the requested depth exceeds the local wall thickness.
 - Existing UVs are preserved where possible by Blender's Boolean evaluator, but new faces need UV work. Material indices can be selected for new faces.
 - This is static surface/edge damage rather than physics destruction or fracture simulation; it does not automatically create separate rubble pieces.
 - The source is intentionally retained and cutters are hidden in the viewport/render by default. Manual edits to cutters are lost upon Refresh.
@@ -114,11 +114,29 @@ Use a simple closed block as the source; avoid unnecessary subdivisions before d
 
 The extension source and Blender manifest live at the repository root. Build the installable Blender extension with `python3 build_zip.py`. Run each test with `blender --background --factory-startup --python-exit-code 1 --python tests/test_damage.py`, replacing the script path for the other tests. The demo generation script is in `examples/make_demo.py`.
 
+## v0.3.3 — selectable Boolean solvers and fast generation
+
+**Boolean & Validation** offers independent controls:
+
+| Boolean Solver | Use |
+|---|---|
+| Float / Fast | Default. Fast floating-point solver (Float on newer Blender versions, Fast on older ones). |
+| Exact | General-purpose solver for complex intersections. Can be slower. |
+| Manifold | Fast solver for suitable manifold solids when supported by the installed Blender. Older versions fall back to Float/Fast and report a warning. |
+
+| Validation | Behavior |
+|---|---|
+| Off (Fast) | Default. Build every planned cutter without running the topology validator or iterative Boolean repair. |
+| Report Only | Inspect the evaluated result once; warn if faults are detected, without discarding cutters. |
+| Repair (Slow) | Run the v0.3.1–0.3.2 solid/cutter checks and retries, potentially using Exact for a failing cut and omitting unrecoverable cutters. |
+
+Select a solver and validation mode, then Generate / Refresh Damage. Keep validation Off while iterating; choose Report Only when inspecting a final result, or Repair for strict topology checks. Off and Report Only deliberately do not guarantee watertight results. The original crack/path budgets still apply.
+
 ## v0.3.2 — source geometry
 
 The source is evaluated with existing non-damage modifiers enabled, and LP Cracks modifiers temporarily disabled. This supports a flat source with an existing Solidify modifier. A true flat plane has no volume; add Solidify before generating cracks.
 
-**Preserve Existing Openings** (enabled by default) compares the positions and types of pre-existing edge/winding faults against the Boolean result. Existing faults may remain; new faults are rejected. Turn this off for closed-only input. Baked copies that retain source openings are explicitly warned as not watertight.
+In Repair mode, **Preserve Existing Openings** (enabled by default) compares the positions and types of pre-existing edge/winding faults against the Boolean result. Existing faults may remain; new faults are rejected. Turn this off for closed-only input. Baked copies that retain source openings are explicitly warned as not watertight.
 
 If source normals, duplicate vertices or boundary holes prevent a good result, use **Source Geometry → Repair Solid Copy**. This makes a separate evaluated, cleaned solid with the same settings, leaves the original mesh unchanged, hides the original in the current viewport to avoid overlap, and selects the copy. The copy closes boundary openings, so inspect it before using Generate / Refresh Damage. The original can be unhidden from the Outliner. Automatic repair cannot fix every overlapping/internal-face defect.
 
@@ -131,4 +149,4 @@ If source normals, duplicate vertices or boundary holes prevent a good result, u
 
 ## Validation
 
-Headless Blender 4.3.2 tests: nine preset/seed combinations on cubes; deterministic refresh; non-manifold edge count; positive smaller volume; baked copy equivalence; clearing restores base; batch generation and per-object variation; duplicate clearing isolation. Y iterations 0–4 across five seeds each, stress/lightning/random pattern tests, 8-unit wall scatter with area density and distance checks, surface filtering, seeded repeatability, manifold bake and branch probability. Wrap mode tested across sixty cube pattern/seed combinations and twenty stepped-solid pattern/seed combinations, with convex and concave traversal, angle cutoff, baking and deterministic regeneration. A thin stepped cornice regression checks the generated cutter volumes, evaluated edges and baked result. Source-geometry regression covers inconsistent face winding, a Solidify modifier on a flat plane, preserving existing openings, and safe repair and bake copies. Blender 5.x has not been tested.
+Headless Blender 4.3.2 tests: nine preset/seed combinations on cubes; deterministic refresh; non-manifold edge count; positive smaller volume; baked copy equivalence; clearing restores base; batch generation and per-object variation; duplicate clearing isolation. Y iterations 0–4 across five seeds each, stress/lightning/random pattern tests, 8-unit wall scatter with area density and distance checks, surface filtering, seeded repeatability, manifold bake and branch probability. Wrap mode tested across sixty cube pattern/seed combinations and twenty stepped-solid pattern/seed combinations, with convex and concave traversal, angle cutoff, baking and deterministic regeneration. A thin stepped cornice regression checks the generated cutter volumes, evaluated edges and baked result in Exact/Repair mode. Fast-mode regression verifies all 34 planned cutters remain, bypasses both topology validators, checks the solver choices against the host RNA, and verifies Report Only never drops a cutter. Source-geometry regression covers inconsistent face winding, a Solidify modifier on a flat plane, preserving existing openings, and safe repair and bake copies. Blender 5.x has not been tested.

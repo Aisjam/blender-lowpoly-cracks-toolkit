@@ -37,6 +37,8 @@ def volume(mesh):
 base = volume(obj.data)
 assert lp.mesh_issue_count(obj.data) == 0
 s=obj.stonewright
+s.boolean_solver="EXACT"
+s.validation_mode="REPAIR"
 s.unique_seed=False
 s.seed=0
 s.path_mode='WRAP'

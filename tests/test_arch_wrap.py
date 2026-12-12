@@ -28,7 +28,7 @@ assert corners==2 and left<1e-5
 assert (end[1]-Vector((1,0,1))).length<1e-4
 assert h.dot(Vector((1,0,0)))>.999
 bm.free()
-s=o.stonewright;s.unique_seed=False;s.path_mode='WRAP';s.cracks=4
+s=o.stonewright;s.boolean_solver="EXACT";s.validation_mode="REPAIR";s.unique_seed=False;s.path_mode='WRAP';s.cracks=4
 s.corner_chips=s.edge_chips=s.pits=0
 s.distribution='SPACED';s.scatter_spacing=.6;s.size_mode='ABSOLUTE';s.length_units=3.0;s.width_units=.085;s.depth_units=.1;s.length_variation=.15;s.branch_iterations=2
 s.surface_filter='ALL'
