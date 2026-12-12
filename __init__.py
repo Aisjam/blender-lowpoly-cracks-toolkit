@@ -1,7 +1,7 @@
 bl_info = {
     "name": "LP Cracks Toolkit",
     "author": "Aisjam",
-    "version": (0, 3, 1),
+    "version": (0, 3, 2),
     "blender": (4, 2, 0),
     "location": "3D View > Sidebar > LP Cracks Toolkit",
     "description": "Seeded, editable stone cracks, chips and surface damage",
@@ -13,6 +13,7 @@ import bmesh
 import hashlib
 import math
 import random
+from collections import Counter
 from mathutils import Vector, Matrix
 from mathutils.bvhtree import BVHTree
 from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty, EnumProperty
@@ -29,7 +30,7 @@ SETTINGS = (
     "crack_length", "crack_width", "crack_depth",
     "path_mode", "wrap_max_angle", "wrap_max_crossings",
     "jaggedness", "segments", "corner_chips", "edge_chips", "chip_size",
-    "chip_depth", "pits", "pit_size", "sharp_angle", "cut_material",
+    "chip_depth", "pits", "pit_size", "sharp_angle", "cut_material", "preserve_source_faults",
 )
 PRESETS = {
     "LIGHT": (1, .65, .025, .035, .35, 5, 2, 2, .075, .65, 0, .09),
@@ -125,6 +126,10 @@ class STONEWRIGHT_Settings(bpy.types.PropertyGroup):
                                min=math.radians(1), max=math.radians(179), subtype='ANGLE')
     cut_material: IntProperty(name="Cut Material Slot", default=0, min=0, max=32767,
                               description="Zero = first material; otherwise use the indicated 1-based existing material slot")
+    preserve_source_faults: BoolProperty(
+        name="Preserve Existing Openings", default=True,
+        description="Allow pre-existing open edges or inconsistent face winding only if damage adds no new topology faults")
+
 
 
 def valid_target(obj):
@@ -343,6 +348,58 @@ def mesh_issue_count(mesh, *, check_vertices=True):
         bm.free()
 
 
+def mesh_faults(mesh, tolerance=None):
+    """Return persistent edge fault signatures, rather than just a count.
+
+    Exact Boolean can reuse a source edge with different vertex indices.
+    Compare local positions and fault type so a new hole cannot be hidden
+    by the simultaneous disappearance of an older fault.
+    """
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bm.normal_update()
+        if tolerance is None:
+            if bm.verts:
+                extent = max(max(v.co[i] for v in bm.verts)-min(v.co[i] for v in bm.verts)
+                             for i in range(3))
+            else:
+                extent = 0
+            tolerance = max(1e-7, extent*1e-6)
+        faults = Counter()
+        for edge in bm.edges:
+            if edge.is_manifold and edge.is_contiguous:
+                continue
+            positions = tuple(sorted(tuple(round(c/tolerance) for c in v.co) for v in edge.verts))
+            fault = len(edge.link_faces) if not edge.is_manifold else "winding"
+            faults[(fault, positions)] += 1
+        volume = bm.calc_volume(signed=False) if bm.faces else 0
+        return faults, tolerance, bool(bm.faces) and volume > 0
+    finally:
+        bm.free()
+
+
+def new_mesh_faults(mesh, baseline, tolerance):
+    faults, _, has_volume = mesh_faults(mesh, tolerance)
+    return not has_volume or bool(faults - baseline)
+
+
+def base_mesh_without_damage(obj, context):
+    """Take an independent evaluated mesh snapshot, preserving modifier states."""
+    visibility = [(m, m.show_viewport) for m in damage_mods(obj)]
+    try:
+        for m, _ in visibility:
+            m.show_viewport = False
+        context.view_layer.update()
+        depsgraph = context.evaluated_depsgraph_get()
+        return bpy.data.meshes.new_from_object(obj.evaluated_get(depsgraph),
+                                              preserve_all_data_layers=True, depsgraph=depsgraph)
+    finally:
+        for m, visible in visibility:
+            m.show_viewport = visible
+        context.view_layer.update()
+
+
 def triangle_self_intersections(geometry):
     """Non-adjacent triangle contacts are conservatively treated as folds."""
     verts, faces = geometry
@@ -555,23 +612,26 @@ def scatter_roots(bm, faces, s, rng, stats=None):
     return placed
 
 
-def plan_damage(obj, s, stats=None):
+def plan_damage(obj, s, stats=None, *, source_mesh=None, allow_open=False):
     """Generate local-space cutter geometry from the base mesh without editing it."""
     rng = rng_for(obj, s)
     bm = bmesh.new()
     result = []
     try:
-        bm.from_mesh(obj.data)
+        bm.from_mesh(source_mesh if source_mesh is not None else obj.data)
         bm.normal_update()
         if len(bm.faces) == 0:
             raise ValueError("Mesh has no faces")
-        if any(not e.is_manifold for e in bm.edges):
-            raise ValueError("Mesh must be a closed, manifold solid (no open boundaries)")
+        if not allow_open and any(not e.is_manifold for e in bm.edges):
+            raise ValueError("Mesh must be a closed solid. Use Repair Solid Copy or enable Preserve Existing Openings.")
+        if allow_open:
+            bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+            bm.normal_update()
         coords = [v.co for v in bm.verts]
         dims = [max(p[i] for p in coords)-min(p[i] for p in coords) for i in range(3)]
         size = min(dims)
         if size < 1e-6:
-            raise ValueError("Mesh has zero thickness")
+            raise ValueError("Mesh has zero thickness. Add a Solidify modifier before generating cracks.")
         # Restrict tiny faces (e.g. bevels) from surface damage placement.
         faces = [f for f in bm.faces if f.calc_area() > size*size*.005 and f.normal.length > 0]
         faces = faces or [f for f in bm.faces if f.calc_area() > 1e-12]
@@ -690,7 +750,7 @@ def plan_damage(obj, s, stats=None):
 
 def generate(obj, settings, context, report=None):
     stats = {}
-    geometry = plan_damage(obj, settings, stats)
+    geometry = []
     material_index = min(max(0, settings.cut_material-1), max(0, len(obj.data.materials)-1))
     # Plan before removing the previous result, and stage new modifiers first.
     old_mods = damage_mods(obj)
@@ -703,6 +763,19 @@ def generate(obj, settings, context, report=None):
         # previous live result if an extreme setting empties the entire mesh.
         for m, _ in old_visibility:
             m.show_viewport = False
+        context.view_layer.update()
+        source = obj.evaluated_get(context.evaluated_depsgraph_get()).data
+        baseline, tolerance, has_volume = mesh_faults(source)
+        if not has_volume:
+            raise ValueError("Source has no usable enclosed volume. Fix face winding or add Solidify to a flat surface; try Repair Solid Copy.")
+        if baseline and not settings.preserve_source_faults:
+            raise ValueError(f"Source has {sum(baseline.values())} pre-existing edge/winding faults. Use Repair Solid Copy or enable Preserve Existing Openings.")
+        # Existing modifiers may create a solid from a plane or change surface
+        # positions. Plan on their evaluated mesh, before LP Cracks modifiers.
+        placement_mesh = source if any(m not in old_mods and m.show_viewport for m in obj.modifiers) else obj.data
+        geometry = plan_damage(obj, settings, stats, source_mesh=placement_mesh,
+                               allow_open=bool(baseline))
+        stats["source_faults"] = sum(baseline.values())
         def remember_cutter(kind, geo):
             cutter = add_cutter(obj, kind, geo, material_index, context)
             new_cutters.append(cutter)
@@ -726,6 +799,8 @@ def generate(obj, settings, context, report=None):
             def evaluated_issues():
                 context.view_layer.update()
                 evaluated = obj.evaluated_get(context.evaluated_depsgraph_get()).data
+                if baseline:
+                    return new_mesh_faults(evaluated, baseline, tolerance)
                 return mesh_issue_count(evaluated, check_vertices=False)
 
             if evaluated_issues():
@@ -736,7 +811,7 @@ def generate(obj, settings, context, report=None):
                 for m in staged:
                     m.show_viewport = False
                 if evaluated_issues():
-                    raise ValueError("Mesh before damage is not closed after existing modifiers. Repair the source first; previous damage kept.")
+                    raise ValueError("The undamaged source changed during evaluation. Use Repair Solid Copy; previous damage kept.")
                 def accept_group(mods):
                     if not mods:
                         return
@@ -787,9 +862,9 @@ def generate(obj, settings, context, report=None):
 
                 accept_group(staged)
                 if evaluated_issues():
-                    raise ValueError("Damage could not produce a closed result; previous damage kept.")
+                    raise ValueError("Damage introduced new topology faults; previous damage kept.")
         if geometry and not new_cutters:
-            raise ValueError("No valid solid cutters remained. Reduce width/depth or try another seed; previous damage kept.")
+            raise ValueError("No valid solid cutters remained. Try Repair Solid Copy, a shallower cut, or another seed; previous damage kept.")
     except Exception:
         for m, visible in old_visibility:
             m.show_viewport = visible
@@ -818,8 +893,10 @@ def generate(obj, settings, context, report=None):
             reasons.append("128-path cap")
         if reasons:
             report({'WARNING'}, f"{obj.name}: placed {stats.get('roots', 0)} crack roots ({', '.join(reasons)})")
+        if stats.get("source_faults"):
+            report({'WARNING'}, f"{obj.name}: source has {stats['source_faults']} pre-existing edge/winding faults; damage adds none. Repair Solid Copy can clean the source.")
         if stats.get("rejected"):
-            report({'WARNING'}, f"{obj.name}: skipped {stats['rejected']} cutter(s) that would create invalid geometry. Remaining damage is closed.")
+            report({'WARNING'}, f"{obj.name}: skipped {stats['rejected']} cutter(s) that would add invalid geometry.")
     return len(new_cutters)
 
 
@@ -931,6 +1008,60 @@ class STONEWRIGHT_OT_cutters(SW_Operator, bpy.types.Operator):
         return {'FINISHED'}
 
 
+class STONEWRIGHT_OT_repair_copy(SW_Operator, bpy.types.Operator):
+    bl_idname = "stonewright.repair_copy"
+    bl_label = "Repair Solid Copy"
+    bl_description = ("Create and select a separate solid copy: weld coincident vertices, cap open boundaries, "
+                      "recalculate face winding; preserve the original object")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        obj = context.active_object
+        mesh = None
+        bm = bmesh.new()
+        try:
+            mesh = base_mesh_without_damage(obj, context)
+            bm.from_mesh(mesh)
+            if not bm.faces:
+                raise ValueError("Source has no faces")
+            extent = max(max(v.co[i] for v in bm.verts)-min(v.co[i] for v in bm.verts)
+                         for i in range(3))
+            bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=max(1e-8, extent*1e-7))
+            loose = [v for v in bm.verts if not v.link_faces]
+            if loose:
+                bmesh.ops.delete(bm, geom=loose, context='VERTS')
+            boundaries = [e for e in bm.edges if e.is_boundary]
+            if boundaries:
+                bmesh.ops.holes_fill(bm, edges=boundaries, sides=0)
+            bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+            bm.normal_update()
+            bm.to_mesh(mesh)
+            mesh.update()
+            if mesh_issue_count(mesh):
+                raise ValueError("Source could not be made solid automatically. Add Solidify for flat meshes or repair overlapping/internal faces in Edit Mode.")
+            copy = bpy.data.objects.new(obj.name + "_Solid", mesh)
+            (obj.users_collection[0] if obj.users_collection else context.collection).objects.link(copy)
+            copy.matrix_world = obj.matrix_world.copy()
+            for key in SETTINGS:
+                setattr(copy.stonewright, key, getattr(obj.stonewright, key))
+        except Exception as exc:
+            if mesh is not None and mesh.users == 0:
+                bpy.data.meshes.remove(mesh)
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        finally:
+            bm.free()
+        for selected in list(context.selected_objects):
+            selected.select_set(False)
+        # The solid copy is at the same position; hide the original only in
+        # this view layer to avoid z-fighting. Its mesh and render state remain intact.
+        obj.hide_set(True, view_layer=context.view_layer)
+        copy.select_set(True)
+        context.view_layer.objects.active = copy
+        self.report({'INFO'}, "Repaired solid copy selected; original preserved and hidden in the viewport. Generate damage on the copy.")
+        return {'FINISHED'}
+
+
 class STONEWRIGHT_OT_bake(SW_Operator, bpy.types.Operator):
     bl_idname = "stonewright.bake"
     bl_label = "Create Baked Copy"
@@ -947,9 +1078,19 @@ class STONEWRIGHT_OT_bake(SW_Operator, bpy.types.Operator):
             self.report({'ERROR'}, "Evaluated mesh is empty")
             return {'CANCELLED'}
         if damage_mods(obj) and mesh_issue_count(mesh, check_vertices=False):
-            bpy.data.meshes.remove(mesh)
-            self.report({'ERROR'}, "Damage has open or non-manifold geometry. Refresh or repair the damage before baking.")
-            return {'CANCELLED'}
+            allowed = False
+            if obj.stonewright.preserve_source_faults:
+                base = base_mesh_without_damage(obj, context)
+                try:
+                    faults, tolerance, has_volume = mesh_faults(base)
+                    allowed = has_volume and not new_mesh_faults(mesh, faults, tolerance)
+                finally:
+                    bpy.data.meshes.remove(base)
+            if not allowed:
+                bpy.data.meshes.remove(mesh)
+                self.report({'ERROR'}, "Damage adds open or non-manifold edges. Refresh damage or use Repair Solid Copy before baking.")
+                return {'CANCELLED'}
+            self.report({'WARNING'}, "Baked copy retains pre-existing source openings; not a watertight solid.")
         copy = bpy.data.objects.new(obj.name + "_Damaged", mesh)
         (obj.users_collection[0] if obj.users_collection else context.collection).objects.link(copy)
         copy.matrix_world = obj.matrix_world.copy()
@@ -1043,6 +1184,10 @@ class STONEWRIGHT_PT_panel(bpy.types.Panel):
         if s.pits:
             box.prop(s, "pit_size", slider=True)
         layout.prop(s, "cut_material")
+        safety = layout.box()
+        safety.label(text="Source Geometry", icon='MESH_DATA')
+        safety.prop(s, "preserve_source_faults")
+        safety.operator("stonewright.repair_copy", icon='DUPLICATE')
         layout.operator("stonewright.generate", icon='MOD_BOOLEAN')
         layout.operator("stonewright.generate", text="Generate Selected").batch = True
         row = layout.row(align=True)
@@ -1055,7 +1200,7 @@ class STONEWRIGHT_PT_panel(bpy.types.Panel):
 
 classes = (STONEWRIGHT_Settings, STONEWRIGHT_OT_generate, STONEWRIGHT_OT_preset,
            STONEWRIGHT_OT_randomize, STONEWRIGHT_OT_clear, STONEWRIGHT_OT_cutters,
-           STONEWRIGHT_OT_bake, STONEWRIGHT_PT_panel)
+           STONEWRIGHT_OT_repair_copy, STONEWRIGHT_OT_bake, STONEWRIGHT_PT_panel)
 
 
 def register():
