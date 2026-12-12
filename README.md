@@ -1,6 +1,6 @@
 # LP Cracks Toolkit
 
-Version 0.3.0 | Created by [Aisjam](https://aisjam.com.au/)
+Version 0.3.1 | Created by [Aisjam](https://aisjam.com.au/)
 
 LP Cracks Toolkit generates stress cracks, recursive Y fractures, lightning cracks, chipped corners, damaged edges and surface pits on existing solid meshes. It uses seeded Boolean cutters, not textures, sculpting or displacement. The original mesh remains unchanged until you choose to bake a copy.
 
@@ -8,9 +8,9 @@ LP Cracks Toolkit generates stress cracks, recursive Y fractures, lightning crac
 
 Blender 4.2 or newer. Tested in Blender 4.3.2.
 
-**[Download LP_Cracks_Toolkit_0.3.0.zip](https://github.com/Aisjam/blender-lowpoly-cracks-toolkit/raw/refs/heads/main/releases/LP_Cracks_Toolkit_0.3.0.zip)**. Install this ZIP directly; the GitHub source archive is not the recommended extension installer.
+**[Download LP_Cracks_Toolkit_0.3.1.zip](https://github.com/Aisjam/blender-lowpoly-cracks-toolkit/raw/refs/heads/main/releases/LP_Cracks_Toolkit_0.3.1.zip)**. Install this ZIP directly; the GitHub source archive is not the recommended extension installer.
 
-This is the renamed Stonewright v0.3.0. Uninstall or disable the former add-on before enabling LP Cracks Toolkit; legacy operator IDs and saved object settings are retained to preserve compatibility with existing scenes.
+This is the continuation of Stonewright v0.3.0. Uninstall or disable the former add-on before enabling LP Cracks Toolkit; legacy operator IDs and saved object settings are retained to preserve compatibility with existing scenes.
 
 1. Open Edit > Preferences > Get Extensions.
 2. Open the top-right menu and choose Install from Disk.
@@ -103,7 +103,7 @@ Use a simple closed block as the source; avoid unnecessary subdivisions before d
 - Pits use shallow faceted volume cutters.
 - The original base mesh determines placement; Boolean modifiers are appended after existing modifiers. For a heavily altered base, bake the shape-changing modifiers before generating damage.
 - Counts are requested maxima, not guaranteed visible marks. Cuts can overlap or extend beyond the mesh. Corner and edge counts depend on detected topology. Each root may generate several separate Boolean paths.
-- Works best on outward-facing, closed architectural solids. Surface-following mode traces triangulated source faces with mitered V-groove sections and Exact Boolean self-intersection handling. Concave shapes, sharp vertices, thin shells, extreme widths or dense intersecting cuts can still create imperfect results. Wrap mode reports non-manifold output; change the seed, reduce overlapping damage, or clean up the baked mesh before export. An empty evaluated result is rejected and the previous damage is restored.
+- Works best on outward-facing, closed architectural solids. Surface-following mode traces triangulated source faces with mitered V-groove sections and Exact Boolean self-intersection handling. Concave shapes, sharp vertices, thin shells, extreme widths or dense intersecting cuts can still challenge Boolean evaluation. Since v0.3.1, cutter volumes are checked before use, the evaluated damage is checked in both path modes, failing cuts are retried with more robust Boolean settings and repaired solid spans where possible, and any remaining hole-producing cuts are skipped. Open or non-manifold edges prevent baking; if no valid cut remains, the previous damage is restored. This does not prevent intentional through-cuts where the requested depth exceeds the local wall thickness.
 - Existing UVs are preserved where possible by Blender's Boolean evaluator, but new faces need UV work. Material indices can be selected for new faces.
 - This is static surface/edge damage rather than physics destruction or fracture simulation; it does not automatically create separate rubble pieces.
 - The source is intentionally retained and cutters are hidden in the viewport/render by default. Manual edits to cutters are lost upon Refresh.
@@ -113,6 +113,13 @@ Use a simple closed block as the source; avoid unnecessary subdivisions before d
 
 The extension source and Blender manifest live at the repository root. Build the installable Blender extension with `python3 build_zip.py`. Run each test with `blender --background --factory-startup --python-exit-code 1 --python tests/test_damage.py`, replacing the script path for the other tests. The demo generation script is in `examples/make_demo.py`.
 
+## v0.3.1 — cutter solidity and Boolean repair
+
+- Reject open or zero-volume cutter meshes before they reach the Boolean stack.
+- Check the evaluated target for open/non-manifold edges and inconsistent winding, retry failing cuts with the Exact solver's hole-tolerant option, and attempt a closed convex-span repair for persistent folded wrap cutters.
+- Keep valid damage and skip unrecoverable cuts. Refuse to bake an open result.
+- Refresh existing objects with **Generate / Refresh Damage** to rebuild their v0.3.0 cutters.
+
 ## Validation
 
-Headless Blender 4.3.2 tests: nine preset/seed combinations on cubes; deterministic refresh; non-manifold edge count; positive smaller volume; baked copy equivalence; clearing restores base; batch generation and per-object variation; duplicate clearing isolation. Y iterations 0–4 across five seeds each, stress/lightning/random pattern tests, 8-unit wall scatter with area density and distance checks, surface filtering, seeded repeatability, manifold bake and branch probability. Wrap mode tested across sixty cube pattern/seed combinations and twenty stepped-solid pattern/seed combinations, with convex and concave traversal, angle cutoff, baking and deterministic regeneration. Complex combinations of heavy chips and wrap cuts may still need cleanup. Blender 5.x has not been tested.
+Headless Blender 4.3.2 tests: nine preset/seed combinations on cubes; deterministic refresh; non-manifold edge count; positive smaller volume; baked copy equivalence; clearing restores base; batch generation and per-object variation; duplicate clearing isolation. Y iterations 0–4 across five seeds each, stress/lightning/random pattern tests, 8-unit wall scatter with area density and distance checks, surface filtering, seeded repeatability, manifold bake and branch probability. Wrap mode tested across sixty cube pattern/seed combinations and twenty stepped-solid pattern/seed combinations, with convex and concave traversal, angle cutoff, baking and deterministic regeneration. A thin stepped cornice regression checks the generated cutter volumes, evaluated edges and baked result. Blender 5.x has not been tested.

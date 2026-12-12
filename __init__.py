@@ -1,7 +1,7 @@
 bl_info = {
     "name": "LP Cracks Toolkit",
     "author": "Aisjam",
-    "version": (0, 3, 0),
+    "version": (0, 3, 1),
     "blender": (4, 2, 0),
     "location": "3D View > Sidebar > LP Cracks Toolkit",
     "description": "Seeded, editable stone cracks, chips and surface damage",
@@ -14,6 +14,7 @@ import hashlib
 import math
 import random
 from mathutils import Vector, Matrix
+from mathutils.bvhtree import BVHTree
 from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty, EnumProperty
 from .surface import SurfaceWalker, wrapped_paths
 
@@ -318,8 +319,139 @@ def chip_geometry(center, normal, radius, depth_factor, rng, kind):
         bm.free()
 
 
+class InvalidCutter(ValueError):
+    """Generated cutter could not form a closed, non-zero-volume solid."""
+
+
+def mesh_issue_count(mesh, *, check_vertices=True):
+    """Detect open/non-manifold edges, inconsistent winding and empty volumes.
+
+    Cutter volumes also require manifold vertices. On a Boolean target we
+    allow point-only contacts between otherwise closed surfaces: they don't
+    create open faces and rejecting them can discard an otherwise valid cut.
+    """
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        if not bm.faces:
+            return 1
+        bm.normal_update()
+        return (sum(not e.is_manifold or not e.is_contiguous for e in bm.edges)
+                + (sum(not v.is_manifold for v in bm.verts) if check_vertices else 0)
+                + int(bm.calc_volume(signed=False) <= 0))
+    finally:
+        bm.free()
+
+
+def triangle_self_intersections(geometry):
+    """Non-adjacent triangle contacts are conservatively treated as folds."""
+    verts, faces = geometry
+    if not faces:
+        return True
+    triangles = [tuple(f) for f in faces]
+    if any(len(f) != 3 for f in triangles):
+        return False
+    tree = BVHTree.FromPolygons(verts, triangles, all_triangles=True)
+    return any(a < b and set(triangles[a]).isdisjoint(triangles[b])
+               for a, b in tree.overlap(tree))
+
+
+def convex_section(points):
+    """Make a closed, outward-facing convex solid from a local sweep span."""
+    bm = bmesh.new()
+    try:
+        for point in points:
+            bm.verts.new(point)
+        hull = bmesh.ops.convex_hull(bm, input=list(bm.verts), use_existing_faces=False)
+        unused = {item for item in hull['geom_unused'] + hull['geom_interior']
+                  if isinstance(item, bmesh.types.BMVert) and item.is_valid}
+        if unused:
+            bmesh.ops.delete(bm, geom=list(unused), context='VERTS')
+        if len(bm.faces) < 4 or any(not e.is_manifold for e in bm.edges):
+            return None
+        bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+        if bm.calc_volume(signed=True) <= 0:
+            return None
+        bm.verts.index_update()
+        return ([v.co.copy() for v in bm.verts],
+                [tuple(v.index for v in face.verts) for face in bm.faces])
+    finally:
+        bm.free()
+
+
+def union_sections(parts, context):
+    """Fuse overlapping convex sections using Blender's Exact solid union.
+
+    An empty collection operand with Self Intersection enabled resolves
+    overlapping closed islands within the mesh itself. Keep the result only
+    when it is a closed manifold; otherwise fall back to independent solids.
+    """
+    verts, faces = [], []
+    for _, (points, polygons) in parts:
+        offset = len(verts)
+        verts.extend(points)
+        faces.extend(tuple(offset+i for i in f) for f in polygons)
+    mesh = oriented_mesh("LP Cracks temporary union", verts, faces)
+    temp = bpy.data.objects.new("LP Cracks temporary union", mesh)
+    empty = bpy.data.collections.new("LP Cracks temporary operand")
+    evaluated = None
+    try:
+        context.collection.objects.link(temp)
+        context.scene.collection.children.link(empty)
+        mod = temp.modifiers.new("Union closed sections", 'BOOLEAN')
+        mod.operation = 'UNION'
+        mod.solver = 'EXACT'
+        mod.operand_type = 'COLLECTION'
+        mod.collection = empty
+        mod.use_self = True
+        context.view_layer.update()
+        dg = context.evaluated_depsgraph_get()
+        evaluated = bpy.data.meshes.new_from_object(temp.evaluated_get(dg), depsgraph=dg)
+        if mesh_issue_count(evaluated):
+            return None
+        return ([v.co.copy() for v in evaluated.vertices],
+                [tuple(f.vertices) for f in evaluated.polygons])
+    finally:
+        bpy.data.objects.remove(temp, do_unlink=True)
+        bpy.data.collections.remove(empty)
+        bpy.data.meshes.remove(mesh)
+        if evaluated is not None:
+            bpy.data.meshes.remove(evaluated)
+
+
+def solid_parts(kind, geometry, context):
+    """Keep a clean sweep intact; repair persistent folds as convex spans.
+
+    Adjacent spans overlap so no sliver of the original mesh remains at
+    their joins. Union them into a single closed volume when possible,
+    or retain separate validated solids as a fallback.
+    """
+    verts, faces = geometry
+    if not kind.startswith('Wrapped') or not triangle_self_intersections(geometry):
+        return [(kind, geometry)]
+    rings = [verts[i:i+3] for i in range(0, len(verts), 3)]
+    result = []
+    for i in range(len(rings)-1):
+        points = list(rings[i]) + list(rings[i+1])
+        if i:
+            points += [a.lerp(b, .12) for a, b in zip(rings[i], rings[i-1])]
+        if i+2 < len(rings):
+            points += [a.lerp(b, .12) for a, b in zip(rings[i+1], rings[i+2])]
+        part = convex_section(points)
+        if part is not None:
+            result.append((f"{kind} Segment", part))
+    if len(result) > 1:
+        union = union_sections(result, context)
+        if union is not None:
+            return [(kind + " Solid", union)]
+    return result
+
+
 def add_cutter(obj, kind, geometry, material_index, context):
     mesh = oriented_mesh("SW " + kind, *geometry)
+    if mesh_issue_count(mesh):
+        bpy.data.meshes.remove(mesh)
+        raise InvalidCutter(f"{kind} did not form a closed volume")
     cutter = bpy.data.objects.new("SW " + obj.name + " | " + kind, mesh)
     try:
         collection = obj.users_collection[0] if obj.users_collection else context.collection
@@ -564,26 +696,100 @@ def generate(obj, settings, context, report=None):
     old_mods = damage_mods(obj)
     old_cutters = owned_cutters(obj)
     new_cutters = []
+    geometry_by_cutter = {}
     old_visibility = [(m, m.show_viewport) for m in old_mods]
     try:
         # Evaluate only the new cuts, not both generations at once. Keep the
         # previous live result if an extreme setting empties the entire mesh.
         for m, _ in old_visibility:
             m.show_viewport = False
+        def remember_cutter(kind, geo):
+            cutter = add_cutter(obj, kind, geo, material_index, context)
+            new_cutters.append(cutter)
+            geometry_by_cutter[cutter] = (kind, geo)
+
         for kind, geo in geometry:
-            new_cutters.append(add_cutter(obj, kind, geo, material_index, context))
+            try:
+                remember_cutter(kind, geo)
+            except InvalidCutter:
+                # A malformed sweep is never used directly as a Boolean operand.
+                alternatives = solid_parts(kind, geo, context)
+                if len(alternatives) == 1 and alternatives[0][0] != kind:
+                    try:
+                        remember_cutter(*alternatives[0])
+                        continue
+                    except InvalidCutter:
+                        pass
+                stats["rejected"] = stats.get("rejected", 0) + 1
         context.view_layer.update()
         if new_cutters:
-            evaluated = obj.evaluated_get(context.evaluated_depsgraph_get()).data
-            if not evaluated.polygons:
-                raise ValueError("Damage would produce an empty mesh. Reduce width, depth or length; previous damage kept.")
-            if settings.path_mode == 'WRAP':
-                check = bmesh.new()
-                try:
-                    check.from_mesh(evaluated)
-                    stats["nonmanifold"] = sum(not e.is_manifold for e in check.edges)
-                finally:
-                    check.free()
+            def evaluated_issues():
+                context.view_layer.update()
+                evaluated = obj.evaluated_get(context.evaluated_depsgraph_get()).data
+                return mesh_issue_count(evaluated, check_vertices=False)
+
+            if evaluated_issues():
+                # Find the Boolean(s) introducing an open or non-manifold cut;
+                # preserve all the valid cuts instead of accepting visible holes.
+                cutter_set = set(new_cutters)
+                staged = [m for m in damage_mods(obj) if m.object in cutter_set]
+                for m in staged:
+                    m.show_viewport = False
+                if evaluated_issues():
+                    raise ValueError("Mesh before damage is not closed after existing modifiers. Repair the source first; previous damage kept.")
+                def accept_group(mods):
+                    if not mods:
+                        return
+                    for m in mods:
+                        m.show_viewport = True
+                    if not evaluated_issues():
+                        return
+                    if len(mods) == 1:
+                        m = mods[0]
+                        # Exact solver's more robust hole-tolerant path is
+                        # slower; only turn it on for a failing individual cut.
+                        if hasattr(m, "use_hole_tolerant"):
+                            m.use_hole_tolerant = True
+                            if not evaluated_issues():
+                                return
+                        cutter = m.object
+                        kind, geo = geometry_by_cutter[cutter]
+                        if kind.startswith("Wrapped"):
+                            parts = solid_parts(kind, geo, context)
+                            # Use a fused solid as a drop-in replacement with the
+                            # same modifier position and material slots.
+                            if len(parts) == 1 and parts[0][0] != kind:
+                                mesh = oriented_mesh("SW " + parts[0][0], *parts[0][1])
+                                if not mesh_issue_count(mesh):
+                                    old_mesh = cutter.data
+                                    for mat in old_mesh.materials:
+                                        mesh.materials.append(mat)
+                                    for face in mesh.polygons:
+                                        face.material_index = material_index
+                                    cutter.data = mesh
+                                    if not evaluated_issues():
+                                        if old_mesh.users == 0:
+                                            bpy.data.meshes.remove(old_mesh)
+                                        return
+                                    cutter.data = old_mesh
+                                bpy.data.meshes.remove(mesh)
+                        m.show_viewport = False
+                        obj.modifiers.remove(m)
+                        new_cutters.remove(cutter)
+                        remove_cutter(cutter)
+                        stats["rejected"] = stats.get("rejected", 0) + 1
+                        return
+                    for m in mods:
+                        m.show_viewport = False
+                    middle = len(mods)//2
+                    accept_group(mods[:middle])
+                    accept_group(mods[middle:])
+
+                accept_group(staged)
+                if evaluated_issues():
+                    raise ValueError("Damage could not produce a closed result; previous damage kept.")
+        if geometry and not new_cutters:
+            raise ValueError("No valid solid cutters remained. Reduce width/depth or try another seed; previous damage kept.")
     except Exception:
         for m, visible in old_visibility:
             m.show_viewport = visible
@@ -612,8 +818,8 @@ def generate(obj, settings, context, report=None):
             reasons.append("128-path cap")
         if reasons:
             report({'WARNING'}, f"{obj.name}: placed {stats.get('roots', 0)} crack roots ({', '.join(reasons)})")
-        if stats.get("nonmanifold"):
-            report({'WARNING'}, f"{obj.name}: {stats['nonmanifold']} non-manifold edges in result. Reduce overlapping damage or try another seed before baking.")
+        if stats.get("rejected"):
+            report({'WARNING'}, f"{obj.name}: skipped {stats['rejected']} cutter(s) that would create invalid geometry. Remaining damage is closed.")
     return len(new_cutters)
 
 
@@ -739,6 +945,10 @@ class STONEWRIGHT_OT_bake(SW_Operator, bpy.types.Operator):
         if not mesh.polygons:
             bpy.data.meshes.remove(mesh)
             self.report({'ERROR'}, "Evaluated mesh is empty")
+            return {'CANCELLED'}
+        if damage_mods(obj) and mesh_issue_count(mesh, check_vertices=False):
+            bpy.data.meshes.remove(mesh)
+            self.report({'ERROR'}, "Damage has open or non-manifold geometry. Refresh or repair the damage before baking.")
             return {'CANCELLED'}
         copy = bpy.data.objects.new(obj.name + "_Damaged", mesh)
         (obj.users_collection[0] if obj.users_collection else context.collection).objects.link(copy)
